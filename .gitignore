@@ -1,0 +1,6 @@
+/target/
+/data/
+/test-music/
+.DS_Store
+.env
+/AGENTS.md

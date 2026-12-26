@@ -2,6 +2,8 @@
 
 面向 NAS 的轻量音乐标签管家：扫描音乐库、读写标签、从多个音乐源刮削、双语歌词、批量修改分隔符、按模板批量重命名。
 
+[查看问题、修复进度和验收清单](docs/issue-tracker.md)
+
 - **单二进制**：Rust 编写，不依赖 Python、Node、ffmpeg、外部数据库
 - **低占用**：空闲时约 15–30 MB 内存（2 个工作线程）
 - **开箱即用**：原生 WebUI 已嵌入二进制，不需要前端构建
@@ -61,7 +63,7 @@
 git clone <repo> tagnest
 cd tagnest
 cp .env.example .env        # 可选：设置密码和端口
-# 编辑 docker-compose.yml，把 /volume1/music 改成你的 NAS 音乐目录
+# 在 .env 设置 TAGNEST_HOST_MUSIC 指向你的 NAS 音乐目录，默认 /volume1/music
 docker compose up -d --build
 ```
 
@@ -129,6 +131,14 @@ PUID=1026 PGID=100 docker compose up -d
 | `TZ` | `Asia/Shanghai` | 时区 |
 | `TAGNEST_LOG` | `tagnest=info` | 日志级别，如 `tagnest=debug` |
 
+## 本机试用与标签回归测试
+
+本机试用时在项目根目录的 `.env` 设置 `TAGNEST_HOST_MUSIC=./test-music` 和 `TAGNEST_HTTP_PORT=127.0.0.1:8080`。启动已有镜像可用 `docker compose up -d --no-build`。打开 [TagNest](http://127.0.0.1:8080)，点击「扫描音乐库」。
+
+智能刮削默认只补空值。勾选覆盖后，逐首预览并确认要写入的字段，已有歌词始终保留。无标题时尝试从文件名提取关键词，纯编号文件请手动输入标题。
+
+运行 `cargo test --locked` 检查保存失败和恢复。安装 Python Mutagen 后，运行 `cargo build --locked && python3 tests/tagging/roundtrip.py`。测试使用临时静音文件、本机模拟源和回环端口 19872。
+
 ## 数据目录与备份
 
 `data/` 下：
@@ -140,6 +150,10 @@ data/
 ├── covers/           # 封面缓存（可重建）
 └── secret.key        # 登录 Cookie 签名密钥（不要泄露）
 ```
+
+保存标签或覆盖已有歌词文件时，先在同一目录编辑临时副本，保留原文件的完整备份，再原子替换。备份名为 `原文件名.时间戳-随机值.bak`，不会自动删除。保存期间请预留两份副本的空间。音频和外挂歌词分别保存，批量中止后已完成的文件不会自动回滚。
+
+恢复时先停止写入，另存当前版本，将目标备份复制回原文件名，再扫描音乐库。若已重命名，请在原目录按旧文件名查找备份。
 
 备份 `config.json` 和 `secret.key` 即可保留设置与登录状态；索引可以随时重建。**音频标签和 `.lrc` 是写回音乐目录的，请自行做好 NAS 快照/备份。**
 
@@ -354,7 +368,7 @@ cargo clippy -- -D warnings   # 可选
 - 网易云歌词接口不是官方 API，若服务端调整可能失效；可只用 LRCLIB。
 - MusicBrainz 有速率限制，批量智能刮削大量歌曲会较慢。
 - 音频播放和歌词预览支持 HTTP Range，可拖动进度条；歌词弹窗内的候选歌词会跟随播放时间高亮。
-- 标签写入直接修改原文件；请保留 NAS 快照/备份，尤其是第一次批量操作前。
+- 写入前请检查可用空间。每次保存会保留独立备份，建议定期整理并保留 NAS 快照。
 - 不支持 CUE 分轨、DSD/DSF、WMA；APE/WavPack 的写入能力取决于文件本身，建议先在副本上验证。
 
 ## License

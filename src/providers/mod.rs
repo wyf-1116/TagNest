@@ -25,9 +25,8 @@ pub struct SearchQuery {
 
 impl From<&Track> for SearchQuery {
     fn from(track: &Track) -> Self {
-        Self {
-            title: track.title.clone(),
-            artist: track.primary_artist().to_string(),
+        let (title,artist)=track.search_terms();
+        Self { title,artist,
             album: track.album.clone(),
             duration_ms: track.duration_ms,
             isrc: track.isrc.clone(),

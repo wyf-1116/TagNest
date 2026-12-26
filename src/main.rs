@@ -5,6 +5,7 @@ mod lyrics;
 mod models;
 mod naming;
 mod providers;
+mod safe_write;
 mod scanner;
 mod store;
 mod tagger;

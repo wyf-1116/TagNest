@@ -6,7 +6,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
-RUN cargo build --release --locked
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target cargo build --release --locked && cp target/release/tagnest /tagnest
 
 FROM debian:bookworm-slim AS runtime
 
@@ -16,7 +16,7 @@ RUN apt-get update \
     && groupadd --gid 1000 tagnest \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin tagnest
 
-COPY --from=builder /src/target/release/tagnest /usr/local/bin/tagnest
+COPY --from=builder /tagnest /usr/local/bin/tagnest
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/tagnest /usr/local/bin/entrypoint.sh
 

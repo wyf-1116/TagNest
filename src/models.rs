@@ -54,6 +54,30 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn search_terms(&self) -> (String, String) {
+        let mut artist = self.primary_artist().trim().to_owned();
+        if !self.title.trim().is_empty() {
+            return (self.title.clone(), artist);
+        }
+        let stem = std::path::Path::new(&self.filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim();
+        let title = if let Some((credit, title)) = stem.split_once(" - ") {
+            if artist.is_empty() && credit.chars().any(char::is_alphabetic) {
+                artist = credit.trim().into();
+            }
+            title.trim()
+        } else {
+            stem
+        };
+        if !title.chars().any(char::is_alphabetic) {
+            return (String::new(), artist);
+        }
+        (title.into(), artist)
+    }
+
     pub fn primary_artist(&self) -> &str {
         if !self.artist.trim().is_empty() {
             &self.artist
@@ -71,7 +95,7 @@ impl Track {
 
 /// Incoming edits from the UI. Numeric values are strings so `""` can clear
 /// the field without needing nested `Option`s in the JSON API.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct TrackPatch {
     pub title: Option<String>,
@@ -198,6 +222,8 @@ impl TrackPatch {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TrackView {
+    pub search_title: String,
+    pub search_artist: String,
     #[serde(flatten)]
     pub track: Track,
     pub album_artist: String,
@@ -212,12 +238,15 @@ impl TrackView {
         let genre = track.genres.join(config.separator_for("genres"));
         let duration = format_duration(track.duration_ms);
         let missing_core = track.is_missing_core_tags();
+        let (search_title, search_artist) = track.search_terms();
         Self {
             track,
             album_artist,
             genre,
             duration,
             missing_core,
+            search_title,
+            search_artist,
         }
     }
 }

@@ -319,6 +319,31 @@ async fn get_track(
     Ok(Json(TrackView::new(track, &config)))
 }
 
+fn refresh_track(track: &mut Track, config: &Config) -> anyhow::Result<()> {
+    let fresh = tagger::read_metadata(Path::new(&track.path), config)?;
+    *track = Track {
+        id: track.id,
+        root: track.root.clone(),
+        rel_path: track.rel_path.clone(),
+        ext: track.ext.clone(),
+        added_at: track.added_at,
+        updated_at: track.updated_at,
+        ..fresh
+    };
+    Ok(())
+}
+
+fn changed_fields(before: &Track, after: &Track) -> HashSet<String> {
+    let old = json!(before);
+    json!(after)
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| old[*k] != **v)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 async fn update_track(
     State(state): State<AppState>,
     AxPath(id): AxPath<u64>,
@@ -333,12 +358,23 @@ async fn update_track(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("歌曲不存在"))?;
     let config = state.config();
+    refresh_track(&mut track, &config).map_err(ApiError::internal)?;
+    let only_fields = json!(patch)
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, _)| k.clone())
+        .collect();
     patch.apply(&mut track, now_secs());
     tagger::write_metadata(
         Path::new(&track.path),
         &track,
         &config,
-        &WriteOptionsExtra::default(),
+        &WriteOptionsExtra {
+            only_fields,
+            ..Default::default()
+        },
     )
     .map_err(ApiError::internal)?;
     state.store.save(&track).map_err(ApiError::internal)?;
@@ -404,7 +440,7 @@ async fn normalize_tags(
             only_fields.insert(field.clone());
         }
     }
-    extra.only_fields = Some(only_fields);
+    extra.only_fields = only_fields;
     let mut updated = 0usize;
     let mut errors = Vec::new();
     for id in body.ids.iter().take(500) {
@@ -412,6 +448,10 @@ async fn normalize_tags(
             errors.push(json!({ "id": id, "error": "歌曲不存在" }));
             continue;
         };
+        if let Err(err) = refresh_track(&mut track, &config) {
+            errors.push(json!({"id":id,"error":format!("{err:#}")}));
+            continue;
+        }
         for field in &fields {
             match field.as_str() {
                 "artist" => {
@@ -496,7 +536,7 @@ async fn clear_fields(
     }
     let config = state.config();
     let mut extra = WriteOptionsExtra {
-        only_fields: Some(fields.clone()),
+        only_fields: fields.clone(),
         ..Default::default()
     };
     extra.replace_cover = false;
@@ -507,6 +547,10 @@ async fn clear_fields(
             errors.push(json!({ "id": id, "error": "歌曲不存在" }));
             continue;
         };
+        if let Err(err) = refresh_track(&mut track, &config) {
+            errors.push(json!({"id":id,"error":format!("{err:#}")}));
+            continue;
+        }
         if fields.contains("artist") {
             track.artist.clear();
         }
@@ -830,7 +874,7 @@ struct LyricsApplyRequest {
     /// False writes tags only and does not create/overwrite a `.lrc` sidecar.
     #[serde(default)]
     write_file: Option<bool>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     overwrite: bool,
 }
 
@@ -844,14 +888,10 @@ struct LyricsBatchRequest {
     /// False writes tags only and does not create/overwrite `.lrc` sidecars.
     #[serde(default)]
     write_file: Option<bool>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     overwrite: bool,
     #[serde(default)]
     sources: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 async fn apply_lyrics(
@@ -864,6 +904,7 @@ async fn apply_lyrics(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("歌曲不存在"))?;
     let config = state.config();
+    refresh_track(&mut track, &config).map_err(ApiError::internal)?;
     if track.has_lyrics && !body.overwrite {
         return Ok(Json(json!({
             "ok": true,
@@ -949,11 +990,20 @@ async fn batch_lyrics(
     };
     let mut results = Vec::new();
     let mut updated = 0usize;
+    for id in body.ids.iter().skip(50) {
+        results.push(
+            json!({"id":id,"ok":false,"skipped":true,"message":"超过单次 50 首限制，未处理"}),
+        );
+    }
     for id in body.ids.iter().take(50) {
         let Some(mut track) = state.store.get(*id).map_err(ApiError::internal)? else {
             results.push(json!({ "id": id, "ok": false, "message": "歌曲不存在" }));
             continue;
         };
+        if let Err(err) = refresh_track(&mut track, &config) {
+            results.push(json!({"id":id,"ok":false,"message":format!("{err:#}")}));
+            continue;
+        }
         if track.has_lyrics && !body.overwrite {
             results.push(json!({ "id": id, "ok": true, "skipped": true, "message": "已有歌词" }));
             continue;
@@ -1157,8 +1207,8 @@ async fn auto_scrape(
         .threshold
         .unwrap_or(config.auto_match_threshold)
         .clamp(0.0, 1.0);
-    let overwrite = body.overwrite.unwrap_or(true);
-    let fetch_cover = body.cover.unwrap_or(true);
+    let overwrite = body.overwrite.unwrap_or(false);
+    let fetch_cover = body.cover.unwrap_or(body.fields.is_empty());
     let sources = if body.sources.is_empty() {
         None
     } else {
@@ -1176,13 +1226,24 @@ async fn auto_scrape(
     };
     let mut results = Vec::new();
     let mut updated = 0usize;
+    for id in body.ids.iter().skip(50) {
+        results.push(
+            json!({"id":id,"ok":false,"skipped":true,"message":"超过单次 50 首限制，未处理"}),
+        );
+    }
     for id in body.ids.iter().take(50) {
         let Some(mut track) = state.store.get(*id).map_err(ApiError::internal)? else {
             results.push(json!({ "id": id, "ok": false, "message": "歌曲不存在" }));
             continue;
         };
-        if track.title.trim().is_empty() && track.primary_artist().is_empty() {
-            results.push(json!({ "id": id, "ok": false, "message": "缺少标题和歌手" }));
+        if let Err(err) = refresh_track(&mut track, &config) {
+            results.push(json!({"id":id,"ok":false,"message":format!("{err:#}")}));
+            continue;
+        }
+        if track.search_terms().0.is_empty() {
+            results.push(
+                json!({ "id": id, "ok": false, "message": "文件名缺少有效标题，请人工确认" }),
+            );
             continue;
         }
         let query = SearchQuery::from(&track);
@@ -1204,21 +1265,36 @@ async fn auto_scrape(
             }));
             continue;
         }
-        let cover = if fetch_cover && !candidate.cover_url.is_empty() {
-            match download_cover(&state.providers.client, &candidate.cover_url, &config).await {
-                Ok(bytes) => Some(bytes),
-                Err(err) => {
-                    tracing::warn!("下载封面失败 {}: {err:#}", candidate.cover_url);
-                    None
+        let cover =
+            if !overwrite && fetch_cover && !track.has_cover && !candidate.cover_url.is_empty() {
+                match download_cover(&state.providers.client, &candidate.cover_url, &config).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        tracing::warn!("下载封面失败 {}: {err:#}", candidate.cover_url);
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
+        if let Err(err) = refresh_track(&mut track, &config) {
+            results.push(json!({"id":id,"ok":false,"message":format!("{err:#}")}));
+            continue;
+        }
+        let before = track.clone();
         merge_candidate(&mut track, &candidate, overwrite, fields.clone(), &config);
+        let mut only_fields = changed_fields(&before, &track);
+        if only_fields.contains("date") {
+            only_fields.remove("year");
+        }
+        if overwrite {
+            results.push(json!({"id":id,"ok":true,"preview":true,"before":before,"after":track,"fields":only_fields,"candidate":candidate}));
+            continue;
+        }
         track.updated_at = now_secs();
         let extra = WriteOptionsExtra {
             cover,
+            only_fields,
             replace_cover: overwrite,
             separator_overrides: scrape_separator_overrides(&config),
             ..Default::default()
@@ -1271,7 +1347,7 @@ struct ApplyScrapeRequest {
     #[serde(default)]
     overwrite: Option<bool>,
     #[serde(default)]
-    fields: Vec<String>,
+    fields: Option<Vec<String>>,
     #[serde(default)]
     cover: Option<bool>,
 }
@@ -1286,18 +1362,14 @@ async fn apply_scrape(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::not_found("歌曲不存在"))?;
     let config = state.config();
-    let overwrite = body.overwrite.unwrap_or(true);
-    let fields = if body.fields.is_empty() {
-        None
-    } else {
-        Some(
-            body.fields
-                .iter()
-                .map(String::as_str)
-                .collect::<HashSet<_>>(),
-        )
-    };
-    let cover = if body.cover.unwrap_or(true) && !body.candidate.cover_url.is_empty() {
+    let overwrite = body.overwrite.unwrap_or(false);
+    let fields = body
+        .fields
+        .as_ref()
+        .map(|list| list.iter().map(String::as_str).collect::<HashSet<_>>());
+    let cover = if body.cover.unwrap_or(body.fields.is_none())
+        && !body.candidate.cover_url.is_empty()
+    {
         match download_cover(&state.providers.client, &body.candidate.cover_url, &config).await {
             Ok(bytes) => Some(bytes),
             Err(err) => {
@@ -1308,10 +1380,17 @@ async fn apply_scrape(
     } else {
         None
     };
+    refresh_track(&mut track, &config).map_err(ApiError::internal)?;
+    let before = track.clone();
     merge_candidate(&mut track, &body.candidate, overwrite, fields, &config);
+    let mut only_fields = changed_fields(&before, &track);
+    if only_fields.contains("date") {
+        only_fields.remove("year");
+    }
     track.updated_at = now_secs();
     let extra = WriteOptionsExtra {
         cover,
+        only_fields,
         replace_cover: overwrite,
         separator_overrides: scrape_separator_overrides(&config),
         ..Default::default()
@@ -1437,6 +1516,7 @@ fn merge_candidate(
     if wanted("disc_total") {
         set_num!(disc_total, candidate.disc_total);
     }
+    let previous_date = track.date.clone();
     set_text!(date, candidate.date.clone());
     if wanted("year") && candidate.year.is_some() && (overwrite || track.year.is_none()) {
         track.year = candidate.year;
@@ -1451,7 +1531,7 @@ fn merge_candidate(
     if wanted("bpm") && candidate.bpm.is_some() && (overwrite || track.bpm.is_none()) {
         track.bpm = candidate.bpm;
     }
-    if track.year.is_none() {
+    if track.date != previous_date {
         track.year = year_from_date(&track.date);
     }
 }

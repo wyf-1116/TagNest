@@ -744,6 +744,10 @@ async function saveTrack(id) {
     mb_album_id: value('mb_album_id'),
     mb_artist_id: value('mb_artist_id'),
   };
+  for (const input of $$('[data-field]', form)) {
+    if (input.value === input.defaultValue) delete patch[input.dataset.field];
+  }
+  if (!Object.keys(patch).length) return toast('没有更改');
   try {
     await withLoading('写入标签…', () => api(`/api/tracks/${id}`, { method: 'PATCH', body: patch }));
     toast('标签已写入文件');
@@ -982,8 +986,8 @@ async function openScrape(ids) {
   state.scrapeSources = new Set(metadataProviders.map((provider) => provider.id));
   const body = `
     <div class="scrape-query">
-      <label class="field"><span>歌曲标题</span><input id="scrape-title" value="${escapeHtml(track.title)}" placeholder="必填"></label>
-      <label class="field"><span>歌手</span><input id="scrape-artist" value="${escapeHtml(track.artist)}" placeholder="可选"></label>
+      <label class="field"><span>歌曲标题</span><input id="scrape-title" value="${escapeHtml(track.search_title || track.title)}" placeholder="必填"></label>
+      <label class="field"><span>歌手</span><input id="scrape-artist" value="${escapeHtml(track.search_artist || track.artist)}" placeholder="可选"></label>
       <label class="field"><span>专辑</span><input id="scrape-album" value="${escapeHtml(track.album)}" placeholder="可选"></label>
       <button class="btn btn-primary" id="run-scrape">${icon('search')}搜索</button>
     </div>
@@ -1027,7 +1031,8 @@ async function openScrape(ids) {
     $$('[data-scrape-field]').forEach((input) => { input.checked = false; });
   });
   $('#scrape-title').addEventListener('keydown', (event) => { if (event.key === 'Enter') runScrapeSearch(id); });
-  if (track.title) runScrapeSearch(id);
+  if ($('#scrape-title').value) runScrapeSearch(id);
+  else $('#scrape-results').textContent = '文件名缺少有效标题，请人工确认并输入歌曲名。';
 }
 
 async function runScrapeSearch(id) {
@@ -1145,6 +1150,10 @@ function openAutoScrapeDialog(ids) {
       <div class="summary-number">${fmtNumber(total)}<small> 首</small></div>
       <p class="hint">按标题、艺术家、专辑和时长自动匹配，匹配度低于 <b>${threshold}%</b> 的歌曲会跳过。</p>
       <label class="check-label" style="margin-top:14px">
+        <input type="checkbox" id="auto-overwrite">
+        覆盖已有标签和封面（逐首预览确认，默认只补空值）
+      </label>
+      <label class="check-label" style="margin-top:8px">
         <input type="checkbox" id="auto-no-lyrics" checked>
         只改元数据（不生成歌词文件）
       </label>
@@ -1152,7 +1161,7 @@ function openAutoScrapeDialog(ids) {
         <input type="checkbox" id="auto-cover" checked>
         同时更新封面
       </label>
-      <p class="hint" style="margin-top:8px">取消勾选会额外为匹配成功的歌曲刮削歌词，耗时更长。</p>
+      <p class="hint" style="margin-top:8px">取消“只改元数据”可补充缺失歌词。已有歌词始终保留。</p>
     </div>
     <div class="scrape-fields-panel">
       <div class="scrape-fields-head">
@@ -1179,13 +1188,51 @@ function openAutoScrapeDialog(ids) {
       toast('请至少选择一个要写入的字段', 'warn');
       return;
     }
+    const overwrite = $('#auto-overwrite').checked;
     closeModal();
-    runAutoScrapeJob(ids.slice(0, 50), noLyrics, fields, cover);
+    runAutoScrapeJob(ids.slice(0, 50), noLyrics, fields, cover, overwrite, ids.slice(50));
   });
 }
 
-async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, cover = true) {
+function confirmScrapeChanges(item, fields, cover) {
+  const panel = document.createElement('div');
+  const labels = new Map(SCRAPE_FIELD_GROUPS.flatMap(group => group.fields));
+  const show = value => escapeHtml(String(value ?? '') || '空');
+  const rows = fields.filter(key => item.fields.includes(key)).map(key =>
+    `<label class="check-label"><input type="checkbox" value="${key}" checked>
+      ${labels.get(key)}　${show(item.before[key])} → ${show(item.after[key])}</label>`);
+  if (cover && item.candidate.cover_url) {
+    rows.push(`<label class="check-label"><input type="checkbox" value="cover" checked>
+      封面　${item.before.has_cover ? '已有封面' : '无'} → ${escapeHtml(item.candidate.source)} 新封面</label>`);
+  }
+  if (!rows.length) return Promise.resolve(null);
+  panel.innerHTML = `<p>确认要写入的字段，取消勾选可保留原值。</p>${rows.join('')}
+    <button class="btn btn-primary" type="button">写入勾选项</button>
+    <button class="btn btn-ghost" type="button">跳过此曲</button>`;
+  $('.auto-job').append(panel);
+  const stop = $('#auto-stop');
+  return new Promise(resolve => {
+    const skip = () => finish(null);
+    function finish(choice) {
+      stop.removeEventListener('click', skip);
+      panel.remove();
+      resolve(choice);
+    }
+    const [save, next] = $$('button', panel);
+    save.onclick = () => {
+      const selected = $$('input:checked', panel).map(input => input.value);
+      finish(selected.length ? selected : null);
+    };
+    next.onclick = skip;
+    stop.addEventListener('click', skip);
+  });
+}
+
+async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, cover = true, overwrite = false, overflow = []) {
   if (!ids.length) return;
+  const lyricsWriteFile = !!state.settings?.config?.lyrics?.write_file;
+  const lyricsEmbed = !lyricsWriteFile || !!state.settings?.config?.lyrics?.embed;
+  const name = id => state.trackMap.get(id)?.filename || `#${id}`;
   let cancelled = false;
   let done = 0;
   let updated = 0;
@@ -1227,8 +1274,7 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
 
   for (const id of ids) {
     if (cancelled) break;
-    const track = state.trackMap.get(id);
-    const label = track ? (track.title || track.filename) : `#${id}`;
+    const label = name(id);
     const current = $('#auto-current');
     if (current) current.textContent = `正在匹配：${label}`;
     try {
@@ -1237,18 +1283,31 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
         body: {
           ids: [id],
           threshold: state.settings?.config?.auto_match_threshold ?? 0.62,
-          overwrite: true,
+          overwrite,
           cover,
           fields,
           sources: enabledMetadataSourceIds(),
         },
       });
       const item = result.results?.[0];
+      if (item?.preview) {
+        const choice = cancelled ? null : await confirmScrapeChanges(item, fields, cover);
+        if (choice) {
+          await api('/api/scrape/apply', { method: 'POST', body: {
+            track_id: id, candidate: item.candidate, overwrite: true,
+            fields: choice.filter(key => key !== 'cover'), cover: choice.includes('cover'),
+          }});
+        } else {
+          item.ok = false;
+          item.skipped = true;
+          item.message = '未处理 · 跳过或无差异';
+        }
+      }
       if (item?.ok) {
         updated += 1;
         successful.push(id);
       } else {
-        failures.push(item || { id, message: '未匹配' });
+        failures.push({id, title: label, message: item?.message || '未匹配'});
       }
     } catch (error) {
       failures.push({ id, title: label, message: error.message });
@@ -1274,7 +1333,7 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
             bilingual: state.settings?.config?.lyrics?.bilingual ?? true,
             embed: lyricsEmbed,
             write_file: lyricsWriteFile,
-            overwrite: state.settings?.config?.lyrics?.overwrite ?? true,
+            overwrite: false,
             sources: enabledLyricsSourceIds(),
           },
         });
@@ -1285,25 +1344,28 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
     }
   }
 
+  for (const id of ids.slice(done)) failures.push({id, title: name(id), message: '未处理 · 已停止'});
+  for (const id of overflow) failures.push({id, title: name(id), message: '未处理 · 单次限 50 首'});
   closeModal();
   const title = cancelled ? '智能刮削已停止' : (noLyrics ? '智能刮削完成' : '智能刮削 + 歌词完成');
   showBatchResult(
     `${title}${lyricsUpdated ? `，歌词写入 ${lyricsUpdated} 首` : ''}`,
     updated,
-    ids.length,
+    ids.length + overflow.length,
     failures,
-    '应用',
+    '应用', successful.map(name),
   );
   if (cancelled) toast(`已停止，完成 ${updated} 首`, 'warn');
   await Promise.all([loadTracks(), loadStats()]);
 }
 
-function showBatchResult(title, updated, total, failures, unit = '处理') {
+function showBatchResult(title, updated, total, failures, unit = '处理', successes = []) {
   const body = `
     <div class="batch-summary">
       <div class="summary-number">${fmtNumber(updated)}<small> / ${fmtNumber(total)}</small></div>
-      <p class="hint">${escapeHtml(title)}：成功${unit} ${fmtNumber(updated)} 首${failures.length ? `，${failures.length} 首未处理` : '。'}</p>
-      ${failures.length ? `<div class="fail-list">${failures.slice(0, 30).map((item) => `
+      <p class="hint">${escapeHtml(title)}：成功${unit} ${fmtNumber(updated)} 首${failures.length ? `，${failures.length} 首失败或未处理` : '。'}</p>
+      ${successes.length ? `<details><summary>成功文件</summary>${successes.map(file => `<div>${escapeHtml(file)}</div>`).join('')}</details>` : ''}
+      ${failures.length ? `<div class="fail-list">${failures.map((item) => `
         <div class="fail-item"><span>${escapeHtml(item.title || `#${item.id}`)}</span><small>${escapeHtml(item.message || '未匹配')}</small></div>`).join('')}</div>` : ''}
     </div>`;
   openModal({ title, subtitle: '批量任务结果', body, footer: `<button class="btn btn-primary" data-close-modal>知道了</button>` });

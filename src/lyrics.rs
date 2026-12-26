@@ -176,12 +176,9 @@ pub fn load(path: &Path) -> Option<String> {
 
 pub fn write(path: &Path, content: &str) -> Result<()> {
     let sidecar = sidecar_path(path);
-    let tmp = sidecar.with_extension("lrc.tmp");
-    std::fs::write(&tmp, content.as_bytes())
-        .with_context(|| format!("写入歌词失败: {}", sidecar.display()))?;
-    std::fs::rename(&tmp, &sidecar)
-        .with_context(|| format!("保存歌词失败: {}", sidecar.display()))?;
-    Ok(())
+    crate::safe_write::replace(&sidecar, |tmp| {
+        std::fs::write(tmp, content.as_bytes()).context("写入歌词失败")
+    })
 }
 
 /// Translation sources often differ by a few hundred milliseconds from the

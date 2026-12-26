@@ -4,6 +4,7 @@ use crate::util::{join_values, sidecar_path, split_values};
 use anyhow::{Context, Result};
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::id3::v2::{Frame, Id3v2Tag};
 use lofty::picture::{Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey, TagExt};
 use lofty::tag::{ItemValue, Tag, TagItem};
@@ -19,9 +20,8 @@ pub struct WriteOptionsExtra {
     /// Optional per-field delimiter overrides, used by batch normalization so
     /// choosing "artists" does not silently change the genre delimiter too.
     pub separator_overrides: std::collections::HashMap<String, String>,
-    /// When set, only these tag fields are touched. Used by batch delimiter
-    /// normalization to leave unselected fields byte-for-byte untouched.
-    pub only_fields: Option<std::collections::HashSet<String>>,
+    /// Empty for cover-only and lyrics-only writes.
+    pub only_fields: std::collections::HashSet<String>,
 }
 
 pub fn read_metadata(path: &Path, config: &Config) -> Result<Track> {
@@ -174,155 +174,215 @@ pub fn write_metadata(
     config: &Config,
     extra: &WriteOptionsExtra,
 ) -> Result<()> {
-    let tagged = lofty::read_from_path(path)
-        .with_context(|| format!("无法读取音频标签: {}", path.display()))?;
-    let tag_type = tagged.primary_tag_type();
-    let mut tag = tagged
-        .primary_tag()
-        .cloned()
-        .unwrap_or_else(|| Tag::new(tag_type));
+    if extra.only_fields.is_empty() && extra.cover.is_none() && !extra.embed_lyrics {
+        return Ok(());
+    }
+    crate::safe_write::replace(path, |path| {
+        let tagged = lofty::read_from(&mut std::fs::File::open(path)?)
+            .with_context(|| format!("无法读取音频标签: {}", path.display()))?;
+        let tag_type = tagged.primary_tag_type();
+        let mut tag = tagged
+            .primary_tag()
+            .cloned()
+            .unwrap_or_else(|| Tag::new(tag_type));
 
-    let wants = |field: &str| {
-        extra
-            .only_fields
-            .as_ref()
-            .map(|fields| fields.contains(field))
-            .unwrap_or(true)
-    };
+        let wants = |field: &str| extra.only_fields.contains(field);
 
-    if wants("title") {
-        set_text(&mut tag, ItemKey::TrackTitle, &track.title);
-    }
-    if wants("artist") {
-        set_text(&mut tag, ItemKey::TrackArtist, &track.artist);
-    }
-    if wants("artists") {
-        // ARTISTS is a multi-value tag: write one value per artist instead of
-        // joining everything into a single "A/B" string.
-        set_multi_text(&mut tag, ItemKey::TrackArtists, &track.artists);
-    }
-    if wants("albumartist") {
-        set_text(
-            &mut tag,
-            ItemKey::AlbumArtist,
-            &join_values(
-                &track.albumartist,
-                field_separator(extra, config, "albumartist"),
-            ),
-        );
-    }
-    if wants("album") {
-        set_text(&mut tag, ItemKey::AlbumTitle, &track.album);
-    }
-    if wants("genres") {
-        set_text(
-            &mut tag,
-            ItemKey::Genre,
-            &join_values(&track.genres, field_separator(extra, config, "genres")),
-        );
-    }
-    if wants("composers") {
-        set_text(
-            &mut tag,
-            ItemKey::Composer,
-            &join_values(
-                &track.composers,
-                field_separator(extra, config, "composers"),
-            ),
-        );
-    }
-    if wants("lyricists") {
-        set_text(
-            &mut tag,
-            ItemKey::Lyricist,
-            &join_values(
-                &track.lyricists,
-                field_separator(extra, config, "lyricists"),
-            ),
-        );
-    }
-    if wants("comment") {
-        set_text(&mut tag, ItemKey::Comment, &track.comment);
-    }
-
-    if wants("track") {
-        set_number(&mut tag, NumberField::Track, track.track);
-    }
-    if wants("track_total") {
-        set_number(&mut tag, NumberField::TrackTotal, track.track_total);
-    }
-    if wants("disc") {
-        set_number(&mut tag, NumberField::Disc, track.disc);
-    }
-    if wants("disc_total") {
-        set_number(&mut tag, NumberField::DiscTotal, track.disc_total);
-    }
-
-    if wants("date") {
-        set_text(&mut tag, ItemKey::RecordingDate, &track.date);
-    }
-    if wants("date") || wants("year") {
-        if let Some(year) = track.year.or_else(|| year_from_date(&track.date)) {
-            tag.set_year(year);
-        } else {
-            tag.remove_year();
+        if wants("title") {
+            set_text(&mut tag, ItemKey::TrackTitle, &track.title);
         }
-    }
-    if wants("isrc") {
-        set_text(&mut tag, ItemKey::Isrc, &track.isrc);
-    }
-    if wants("label") {
-        set_text(&mut tag, ItemKey::Label, &track.label);
-    }
-    if wants("catalog_number") {
-        set_text(&mut tag, ItemKey::CatalogNumber, &track.catalog_number);
-    }
-    if wants("mb_track_id") {
-        set_text(
-            &mut tag,
-            ItemKey::MusicBrainzRecordingId,
-            &track.mb_track_id,
-        );
-        tag.remove_key(&ItemKey::MusicBrainzTrackId);
-    }
-    if wants("mb_album_id") {
-        set_text(&mut tag, ItemKey::MusicBrainzReleaseId, &track.mb_album_id);
-    }
-    if wants("mb_artist_id") {
-        set_text(&mut tag, ItemKey::MusicBrainzArtistId, &track.mb_artist_id);
-    }
-    if wants("bpm") {
-        if let Some(bpm) = track.bpm {
-            tag.insert_text(ItemKey::IntegerBpm, bpm.to_string());
-        } else {
-            tag.remove_key(&ItemKey::IntegerBpm);
-            tag.remove_key(&ItemKey::Bpm);
+        if wants("artist") {
+            set_text(&mut tag, ItemKey::TrackArtist, &track.artist);
         }
-    }
+        if wants("artists") {
+            // ARTISTS is a multi-value tag: write one value per artist instead of
+            // joining everything into a single "A/B" string.
+            set_multi_text(&mut tag, ItemKey::TrackArtists, &track.artists);
+        }
+        if wants("albumartist") {
+            set_text(
+                &mut tag,
+                ItemKey::AlbumArtist,
+                &join_values(
+                    &track.albumartist,
+                    field_separator(extra, config, "albumartist"),
+                ),
+            );
+        }
+        if wants("album") {
+            set_text(&mut tag, ItemKey::AlbumTitle, &track.album);
+        }
+        if wants("genres") {
+            set_text(
+                &mut tag,
+                ItemKey::Genre,
+                &join_values(&track.genres, field_separator(extra, config, "genres")),
+            );
+        }
+        if wants("composers") {
+            set_text(
+                &mut tag,
+                ItemKey::Composer,
+                &join_values(
+                    &track.composers,
+                    field_separator(extra, config, "composers"),
+                ),
+            );
+        }
+        if wants("lyricists") {
+            set_text(
+                &mut tag,
+                ItemKey::Lyricist,
+                &join_values(
+                    &track.lyricists,
+                    field_separator(extra, config, "lyricists"),
+                ),
+            );
+        }
+        if wants("comment") {
+            set_text(&mut tag, ItemKey::Comment, &track.comment);
+        }
 
-    if let Some(cover) = &extra.cover {
-        let has_cover = !tag.pictures().is_empty();
-        if extra.replace_cover || !has_cover {
-            match Picture::from_reader(&mut Cursor::new(cover)) {
-                Ok(mut picture) => {
-                    picture.set_pic_type(PictureType::CoverFront);
-                    tag.remove_picture_type(PictureType::CoverFront);
-                    tag.push_picture(picture);
-                }
-                Err(err) => tracing::warn!("封面图片无法解析，已跳过写入: {err}"),
+        if wants("track") {
+            set_number(&mut tag, NumberField::Track, track.track);
+        }
+        if wants("track_total") {
+            set_number(&mut tag, NumberField::TrackTotal, track.track_total);
+        }
+        if wants("disc") {
+            set_number(&mut tag, NumberField::Disc, track.disc);
+        }
+        if wants("disc_total") {
+            set_number(&mut tag, NumberField::DiscTotal, track.disc_total);
+        }
+
+        if wants("date") {
+            set_text(&mut tag, ItemKey::RecordingDate, &track.date);
+        } else if wants("year") {
+            if let Some(year) = track.year.or_else(|| year_from_date(&track.date)) {
+                tag.set_year(year);
+            } else {
+                tag.remove_year();
             }
         }
-    }
-
-    if let Some(lyrics) = &extra.lyrics {
-        if extra.embed_lyrics {
-            set_text(&mut tag, ItemKey::Lyrics, lyrics);
+        if wants("isrc") {
+            set_text(&mut tag, ItemKey::Isrc, &track.isrc);
         }
-    }
+        if wants("label") {
+            set_text(&mut tag, ItemKey::Label, &track.label);
+        }
+        if wants("catalog_number") {
+            set_text(&mut tag, ItemKey::CatalogNumber, &track.catalog_number);
+        }
+        if wants("mb_track_id") {
+            set_text(
+                &mut tag,
+                ItemKey::MusicBrainzRecordingId,
+                &track.mb_track_id,
+            );
+            tag.remove_key(&ItemKey::MusicBrainzTrackId);
+        }
+        if wants("mb_album_id") {
+            set_text(&mut tag, ItemKey::MusicBrainzReleaseId, &track.mb_album_id);
+        }
+        if wants("mb_artist_id") {
+            set_text(&mut tag, ItemKey::MusicBrainzArtistId, &track.mb_artist_id);
+        }
+        if wants("bpm") {
+            if let Some(bpm) = track.bpm {
+                tag.insert_text(ItemKey::IntegerBpm, bpm.to_string());
+            } else {
+                tag.remove_key(&ItemKey::IntegerBpm);
+                tag.remove_key(&ItemKey::Bpm);
+            }
+        }
 
-    tag.save_to_path(path, WriteOptions::default())
-        .with_context(|| format!("写入音频标签失败: {}", path.display()))?;
-    Ok(())
+        if let Some(cover) = &extra.cover {
+            let has_cover = !tag.pictures().is_empty();
+            if extra.replace_cover || !has_cover {
+                match Picture::from_reader(&mut Cursor::new(cover)) {
+                    Ok(mut picture) => {
+                        picture.set_pic_type(PictureType::CoverFront);
+                        tag.remove_picture_type(PictureType::CoverFront);
+                        tag.push_picture(picture);
+                    }
+                    Err(err) => tracing::warn!("封面图片无法解析，已跳过写入: {err}"),
+                }
+            }
+        }
+
+        if let Some(lyrics) = &extra.lyrics {
+            if extra.embed_lyrics {
+                set_text(&mut tag, ItemKey::Lyrics, lyrics);
+            }
+        }
+
+        let options = WriteOptions::default().use_id3v23(false);
+        if tagged.file_type() == FileType::Mpeg {
+            // Generic tags lose language/description on USLT and COMM. Keep native
+            // frames, replacing only the IDs selected for this operation.
+            let mut original = lofty::mpeg::MpegFile::read_from(
+                &mut std::fs::File::open(path)?,
+                Default::default(),
+            )?
+            .id3v2()
+            .cloned()
+            .unwrap_or_default();
+            let selected = |frame: &Frame<'_>| match frame {
+                Frame::UserText(t) => match t.description.to_ascii_uppercase().as_str() {
+                    "ARTISTS" => wants("artists"),
+                    "CATALOGNUMBER" => wants("catalog_number"),
+                    "MUSICBRAINZ RELEASE TRACK ID" => wants("mb_track_id"),
+                    "MUSICBRAINZ ALBUM ID" => wants("mb_album_id"),
+                    "MUSICBRAINZ ARTIST ID" => wants("mb_artist_id"),
+                    _ => false,
+                },
+                Frame::UniqueFileIdentifier(f) => {
+                    wants("mb_track_id") && f.owner == "http://musicbrainz.org"
+                }
+                Frame::Picture(f) => {
+                    extra.cover.is_some() && f.picture.pic_type() == PictureType::CoverFront
+                }
+                _ => match frame.id_str() {
+                    "TIT2" => wants("title"),
+                    "TPE1" => wants("artist"),
+                    "TPE2" => wants("albumartist"),
+                    "TALB" => wants("album"),
+                    "TCON" => wants("genres"),
+                    "TCOM" => wants("composers"),
+                    "TEXT" => wants("lyricists"),
+                    "COMM" => wants("comment"),
+                    "TRCK" => wants("track") || wants("track_total"),
+                    "TPOS" => wants("disc") || wants("disc_total"),
+                    "TDRC" => wants("date") || wants("year"),
+                    "TSRC" => wants("isrc"),
+                    "TPUB" => wants("label"),
+                    "TBPM" => wants("bpm"),
+                    "USLT" => extra.embed_lyrics,
+                    _ => false,
+                },
+            };
+            // Lofty emits a single NUL for absent descriptions. Use UTF-8 so this
+            // cannot consume image bytes as a UTF-16 description on the next read.
+            let pictures: Vec<_> = original
+                .remove(&lofty::id3::v2::FrameId::Valid("APIC".into()))
+                .collect();
+            for mut frame in pictures {
+                if let Frame::Picture(p) = &mut frame {
+                    p.encoding = lofty::TextEncoding::UTF8;
+                }
+                original.insert(frame);
+            }
+            original.retain(|f| !selected(f));
+            for frame in Id3v2Tag::from(tag).into_iter().filter(selected) {
+                original.insert(frame);
+            }
+            original.save_to_path(path, options)?;
+        } else {
+            tag.save_to_path(path, options)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn read_cover(path: &Path) -> Option<(Vec<u8>, String)> {

@@ -18,9 +18,9 @@ services:
     volumes:
       # 配置、索引、封面缓存和歌词之外的辅助数据。
       - ./data:/data
-      # 改成 NAS 上的真实音乐目录；容器内路径固定为 /music。
+      # 部署 NAS 时设置 TAGNEST_HOST_MUSIC；容器内路径固定为 /music。
       # 这个目录需要可写，标签和歌词会写回文件。
-      - /volume1/music:/music
+      - ${TAGNEST_HOST_MUSIC:-/volume1/music}:/music
     healthcheck:
       test: ["CMD-SHELL", "/usr/local/bin/tagnest --healthcheck --port 8080"]
       interval: 30s
