@@ -3,6 +3,85 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 const REFERER: &str = "https://y.qq.com/";
+const QQ_COVER_HOSTS: [&str; 2] = ["y.gtimg.cn", "y.qq.com"];
+const QQ_COVER_PREFIX: &str = "/music/photo_new/";
+const QQ_COVER_LARGE: &str = "T002R800x800M000";
+const QQ_COVER_SMALL: &str = "T002R300x300M000";
+
+pub fn album_cover_url(album_mid: &str) -> String {
+    if !valid_album_mid(album_mid) {
+        return String::new();
+    }
+    format!("https://y.gtimg.cn/music/photo_new/{QQ_COVER_LARGE}{album_mid}.jpg")
+}
+
+pub fn is_qq_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    QQ_COVER_HOSTS.contains(&host.as_str())
+}
+
+pub fn is_trusted_qq_cover_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    trusted_qq_host(&parsed).is_some() && qq_cover_album(&parsed).is_some()
+}
+
+/// Return the 300x300 fallback URL only for a trusted QQ 800x800 album cover.
+pub fn trusted_cover_fallback(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = trusted_qq_host(&parsed)?;
+    let (album_mid, large) = qq_cover_album(&parsed)?;
+    if !large {
+        return None;
+    }
+    Some(format!(
+        "https://{host}/music/photo_new/{QQ_COVER_SMALL}{album_mid}.jpg"
+    ))
+}
+
+fn trusted_qq_host(parsed: &url::Url) -> Option<String> {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    QQ_COVER_HOSTS.contains(&host.as_str()).then_some(host)
+}
+
+fn qq_cover_album(parsed: &url::Url) -> Option<(String, bool)> {
+    let path = parsed.path();
+    if let Some(mid) = path
+        .strip_prefix(&format!("{QQ_COVER_PREFIX}{QQ_COVER_LARGE}"))
+        .and_then(|value| value.strip_suffix(".jpg"))
+    {
+        if valid_album_mid(mid) {
+            return Some((mid.to_string(), true));
+        }
+    }
+    if let Some(mid) = path
+        .strip_prefix(&format!("{QQ_COVER_PREFIX}{QQ_COVER_SMALL}"))
+        .and_then(|value| value.strip_suffix(".jpg"))
+    {
+        if valid_album_mid(mid) {
+            return Some((mid.to_string(), false));
+        }
+    }
+    None
+}
+
+fn valid_album_mid(album_mid: &str) -> bool {
+    !album_mid.is_empty()
+        && album_mid.len() <= 128
+        && album_mid
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
 
 pub async fn search_metadata(
     client: &reqwest::Client,
@@ -25,20 +104,9 @@ pub async fn search_metadata(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let album_mid = song
-            .get("albummid")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let duration_ms = song
-            .get("interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            * 1000;
-        let cover_url = if album_mid.is_empty() {
-            String::new()
-        } else {
-            format!("https://y.qq.com/music/photo_new/T002R300x300M000{album_mid}.jpg")
-        };
+        let album_mid = song.get("albummid").and_then(|v| v.as_str()).unwrap_or("");
+        let duration_ms = song.get("interval").and_then(|v| v.as_u64()).unwrap_or(0) * 1000;
+        let cover_url = album_cover_url(album_mid);
         out.push(Candidate {
             source: "qq".into(),
             source_id: songmid.to_string(),
@@ -86,29 +154,17 @@ pub async fn search(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        candidate.duration_ms = song
-            .get("interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0)
-            * 1000;
+        candidate.duration_ms = song.get("interval").and_then(|v| v.as_u64()).unwrap_or(0) * 1000;
         candidate.preview = preview(&candidate.synced_lyrics, &candidate.plain_lyrics);
         out.push(candidate);
     }
     Ok(out)
 }
 
-pub async fn fetch(
-    client: &reqwest::Client,
-    id: &str,
-    base_url: &str,
-) -> Result<LyricsCandidate> {
+pub async fn fetch(client: &reqwest::Client, id: &str, base_url: &str) -> Result<LyricsCandidate> {
     let response = client
         .get(format!("{base_url}/lyric/fcgi-bin/fcg_query_lyric_new.fcg"))
-        .query(&[
-            ("songmid", id),
-            ("format", "json"),
-            ("nobase64", "1"),
-        ])
+        .query(&[("songmid", id), ("format", "json"), ("nobase64", "1")])
         .header("Referer", REFERER)
         .send()
         .await
@@ -253,4 +309,3 @@ fn preview(synced: &str, plain: &str) -> String {
     let source = if synced.is_empty() { plain } else { synced };
     source.lines().take(4).collect::<Vec<_>>().join("\n")
 }
-

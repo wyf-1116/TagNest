@@ -3,11 +3,12 @@ use crate::config::{Config, Paths};
 use crate::lyrics;
 use crate::models::{year_from_date, Page, Stats, Track, TrackPatch, TrackView};
 use crate::naming;
-use crate::providers::{Candidate, Providers, SearchQuery};
+use crate::providers::{qq, Candidate, Providers, SearchQuery};
 use crate::scanner::ScanManager;
 use crate::store::Store;
 use crate::tagger::{self, WriteOptionsExtra};
 use crate::util::{extension, join_values, now_secs, safe_join, sidecar_path, split_values};
+use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -1265,15 +1266,24 @@ async fn auto_scrape(
             }));
             continue;
         }
+        let had_cover = track.has_cover;
+        let mut cover_outcome = json!({"status":"skipped"});
         let cover =
             if !overwrite && fetch_cover && !track.has_cover && !candidate.cover_url.is_empty() {
                 match download_cover(&state.providers.client, &candidate.cover_url, &config).await {
-                    Ok(bytes) => Some(bytes),
+                    Ok(downloaded) => {
+                        cover_outcome = cover_applied_json(&downloaded);
+                        Some(downloaded.bytes)
+                    }
                     Err(err) => {
                         tracing::warn!("下载封面失败 {}: {err:#}", candidate.cover_url);
+                        cover_outcome = cover_failed_json(had_cover, &err);
                         None
                     }
                 }
+            } else if !overwrite && fetch_cover && !candidate.cover_url.is_empty() {
+                cover_outcome = json!({"status":"kept","message":"已有封面，按覆盖设置保留原封面"});
+                None
             } else {
                 None
             };
@@ -1288,7 +1298,7 @@ async fn auto_scrape(
             only_fields.remove("year");
         }
         if overwrite {
-            results.push(json!({"id":id,"ok":true,"preview":true,"before":before,"after":track,"fields":only_fields,"candidate":candidate}));
+            results.push(json!({"id":id,"ok":true,"preview":true,"before":before,"after":track,"fields":only_fields,"candidate":candidate,"cover":{"status":"pending"}}));
             continue;
         }
         track.updated_at = now_secs();
@@ -1316,6 +1326,7 @@ async fn auto_scrape(
                             "score": candidate.match_score,
                             "source": candidate.source,
                             "candidate": candidate,
+                            "cover": cover_outcome,
                         }));
                     }
                     Err(err) => results.push(json!({
@@ -1367,21 +1378,30 @@ async fn apply_scrape(
         .fields
         .as_ref()
         .map(|list| list.iter().map(String::as_str).collect::<HashSet<_>>());
-    let cover = if body.cover.unwrap_or(body.fields.is_none())
-        && !body.candidate.cover_url.is_empty()
-    {
+    refresh_track(&mut track, &config).map_err(ApiError::internal)?;
+    let before = track.clone();
+    let had_cover = before.has_cover;
+    let cover_requested =
+        body.cover.unwrap_or(body.fields.is_none()) && !body.candidate.cover_url.is_empty();
+    let mut cover_outcome = json!({"status":"skipped"});
+    let cover = if cover_requested && !overwrite && had_cover {
+        cover_outcome = json!({"status":"kept","message":"已有封面，按覆盖设置保留原封面"});
+        None
+    } else if cover_requested {
         match download_cover(&state.providers.client, &body.candidate.cover_url, &config).await {
-            Ok(bytes) => Some(bytes),
+            Ok(downloaded) => {
+                cover_outcome = cover_applied_json(&downloaded);
+                Some(downloaded.bytes)
+            }
             Err(err) => {
                 tracing::warn!("下载封面失败 {}: {err:#}", body.candidate.cover_url);
+                cover_outcome = cover_failed_json(had_cover, &err);
                 None
             }
         }
     } else {
         None
     };
-    refresh_track(&mut track, &config).map_err(ApiError::internal)?;
-    let before = track.clone();
     merge_candidate(&mut track, &body.candidate, overwrite, fields, &config);
     let mut only_fields = changed_fields(&before, &track);
     if only_fields.contains("date") {
@@ -1406,6 +1426,7 @@ async fn apply_scrape(
     Ok(Json(json!({
         "ok": true,
         "track": TrackView::new(track, &config),
+        "cover": cover_outcome,
     })))
 }
 
@@ -1845,18 +1866,79 @@ async fn naming_variables() -> Json<Value> {
     }))
 }
 
+#[derive(Clone, Debug)]
+struct DownloadedCover {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    url: String,
+    fallback_used: bool,
+}
+
+struct FetchedCover {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
 async fn download_cover(
     client: &reqwest::Client,
     url: &str,
     config: &Config,
-) -> anyhow::Result<Vec<u8>> {
-    let parsed = url::Url::parse(url)?;
-    if parsed.scheme() != "https" {
-        anyhow::bail!("封面地址必须是 HTTPS");
+) -> anyhow::Result<DownloadedCover> {
+    download_cover_via(url, |target| {
+        let client = client.clone();
+        let config = config.clone();
+        async move { fetch_cover_image(&client, &target, &config).await }
+    })
+    .await
+}
+
+async fn download_cover_via<F, Fut>(url: &str, mut fetch: F) -> anyhow::Result<DownloadedCover>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<FetchedCover>>,
+{
+    validate_cover_url(url)?;
+    let fallback_url = qq::trusted_cover_fallback(url);
+    let primary_err = match fetch(url.to_string()).await {
+        Ok(cover) => {
+            return Ok(DownloadedCover {
+                bytes: cover.bytes,
+                width: cover.width,
+                height: cover.height,
+                url: url.to_string(),
+                fallback_used: false,
+            });
+        }
+        Err(err) => err,
+    };
+    if let Some(fallback_url) = fallback_url {
+        validate_cover_url(&fallback_url)?;
+        match fetch(fallback_url.clone()).await {
+            Ok(cover) => {
+                return Ok(DownloadedCover {
+                    bytes: cover.bytes,
+                    width: cover.width,
+                    height: cover.height,
+                    url: fallback_url,
+                    fallback_used: true,
+                });
+            }
+            Err(fallback_err) => {
+                anyhow::bail!("封面下载失败（原图：{primary_err:#}；回退小图：{fallback_err:#}）");
+            }
+        }
     }
-    if !allowed_cover_host(parsed.host_str().unwrap_or("")) {
-        anyhow::bail!("封面域名不在允许列表");
-    }
+    Err(primary_err)
+}
+
+async fn fetch_cover_image(
+    client: &reqwest::Client,
+    url: &str,
+    config: &Config,
+) -> anyhow::Result<FetchedCover> {
+    validate_cover_url(url)?;
     let response = client.get(url).send().await?;
     if !response.status().is_success() {
         anyhow::bail!("封面下载返回 HTTP {}", response.status());
@@ -1882,11 +1964,65 @@ async fn download_cover(
     if bytes.len() < 100 {
         anyhow::bail!("封面内容为空");
     }
-    Ok(bytes.to_vec())
+    decode_cover(bytes.to_vec())
+}
+
+fn decode_cover(bytes: Vec<u8>) -> anyhow::Result<FetchedCover> {
+    let (width, height) = image_dimensions(&bytes).context("封面图片无法解码")?;
+    Ok(FetchedCover {
+        bytes,
+        width,
+        height,
+    })
+}
+
+fn validate_cover_url(url: &str) -> anyhow::Result<url::Url> {
+    let parsed = url::Url::parse(url)?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("封面地址必须是 HTTPS");
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if !allowed_cover_host(host) {
+        anyhow::bail!("封面域名不在允许列表");
+    }
+    if qq::is_qq_host(host) && !qq::is_trusted_qq_cover_url(url) {
+        anyhow::bail!("QQ 音乐封面地址不受信任");
+    }
+    Ok(parsed)
+}
+
+fn cover_applied_json(downloaded: &DownloadedCover) -> Value {
+    json!({
+        "status": "applied",
+        "url": downloaded.url,
+        "width": downloaded.width,
+        "height": downloaded.height,
+        "fallback_used": downloaded.fallback_used,
+        "message": if downloaded.fallback_used {
+            format!("封面原图不可用，已使用回退图 {}×{}", downloaded.width, downloaded.height)
+        } else {
+            format!("封面已写入 {}×{}", downloaded.width, downloaded.height)
+        },
+    })
+}
+
+fn cover_failed_json(had_cover: bool, err: &anyhow::Error) -> Value {
+    let message = if had_cover {
+        format!("封面获取失败，已保留原封面：{err:#}")
+    } else {
+        format!("封面获取失败，未写入封面：{err:#}")
+    };
+    json!({
+        "status": "failed",
+        "message": message,
+    })
 }
 
 fn allowed_cover_host(host: &str) -> bool {
     let host = host.to_lowercase();
+    if matches!(host.as_str(), "y.gtimg.cn" | "y.qq.com") {
+        return true;
+    }
     [
         "coverartarchive.org",
         "archive.org",
@@ -1897,6 +2033,25 @@ fn allowed_cover_host(host: &str) -> bool {
     ]
     .iter()
     .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+const MAX_COVER_DIMENSION: u32 = 16_384;
+const MAX_COVER_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn image_dimensions(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("无法识别封面图片格式")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_DIMENSION);
+    limits.max_image_height = Some(MAX_COVER_DIMENSION);
+    limits.max_alloc = Some(MAX_COVER_DECODE_BYTES);
+    reader.limits(limits);
+    let decoded = reader.decode().context("封面图片无法解码")?;
+    if decoded.width() == 0 || decoded.height() == 0 {
+        anyhow::bail!("封面尺寸无效");
+    }
+    Ok((decoded.width(), decoded.height()))
 }
 
 fn invalidate_cover(paths: &Paths, id: u64) {
@@ -1973,4 +2128,244 @@ async fn static_file(uri: axum::http::Uri) -> Response {
         HeaderValue::from_static("same-origin"),
     );
     response
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    fn real_image(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([32, 96, 160]));
+        let mut cursor = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut cursor, format)
+            .expect("encode synthetic image");
+        cursor.into_inner()
+    }
+
+    fn real_png(width: u32, height: u32) -> Vec<u8> {
+        real_image(width, height, image::ImageFormat::Png)
+    }
+
+    fn real_jpeg(width: u32, height: u32) -> Vec<u8> {
+        real_image(width, height, image::ImageFormat::Jpeg)
+    }
+
+    fn png_without_idat(width: u32, height: u32) -> Vec<u8> {
+        let source = real_png(width, height);
+        let mut out = source[..8].to_vec();
+        let mut index = 8usize;
+        while index + 12 <= source.len() {
+            let len = u32::from_be_bytes([
+                source[index],
+                source[index + 1],
+                source[index + 2],
+                source[index + 3],
+            ]) as usize;
+            let end = index + 12 + len;
+            if end > source.len() {
+                break;
+            }
+            if &source[index + 4..index + 8] != b"IDAT" {
+                out.extend_from_slice(&source[index..end]);
+            }
+            index = end;
+        }
+        out
+    }
+
+    fn jpeg_without_scan(width: u32, height: u32) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        out.extend((height as u16).to_be_bytes());
+        out.extend((width as u16).to_be_bytes());
+        out.extend([0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        out.extend([0xFF, 0xD9]);
+        out
+    }
+
+    fn gif_header_only(width: u16, height: u16) -> Vec<u8> {
+        let mut out = b"GIF89a".to_vec();
+        out.extend(width.to_le_bytes());
+        out.extend(height.to_le_bytes());
+        out.extend([0x00, 0x00, 0x00, 0x3B]);
+        out
+    }
+
+    fn decode_fetched(bytes: Vec<u8>) -> anyhow::Result<FetchedCover> {
+        decode_cover(bytes)
+    }
+
+    #[test]
+    fn qq_album_url_prefers_800_and_fallback_is_strictly_trusted() {
+        let album_mid = "002fRO0N4FftzY";
+        let large = qq::album_cover_url(album_mid);
+        assert_eq!(
+            large,
+            "https://y.gtimg.cn/music/photo_new/T002R800x800M000002fRO0N4FftzY.jpg"
+        );
+        assert_eq!(
+            qq::trusted_cover_fallback(&large).as_deref(),
+            Some("https://y.gtimg.cn/music/photo_new/T002R300x300M000002fRO0N4FftzY.jpg")
+        );
+        assert_eq!(
+            qq::trusted_cover_fallback(
+                "https://y.qq.com/music/photo_new/T002R300x300M000002fRO0N4FftzY.jpg"
+            ),
+            None
+        );
+        assert_eq!(
+            qq::trusted_cover_fallback(
+                "http://y.gtimg.cn/music/photo_new/T002R800x800M000002fRO0N4FftzY.jpg"
+            ),
+            None
+        );
+        assert_eq!(
+            qq::trusted_cover_fallback(
+                "https://evil.example/music/photo_new/T002R800x800M000002fRO0N4FftzY.jpg"
+            ),
+            None
+        );
+        assert_eq!(
+            qq::trusted_cover_fallback(
+                "https://y.gtimg.cn/music/photo_new/T002R800x800M000002fRO0N4FftzY.jpg?x=1"
+            ),
+            None
+        );
+        assert_eq!(
+            qq::trusted_cover_fallback("https://y.gtimg.cn/other/300x300.jpg"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn qq_cover_uses_800_without_requesting_fallback_on_success() {
+        let album_mid = "002fRO0N4FftzY";
+        let large = qq::album_cover_url(album_mid);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorder = calls.clone();
+        let result = download_cover_via(&large, move |target| {
+            recorder.borrow_mut().push(target.clone());
+            async move {
+                if target.contains("T002R800x800M000") {
+                    decode_fetched(real_png(800, 800))
+                } else {
+                    Err(anyhow::anyhow!("不应请求回退小图"))
+                }
+            }
+        })
+        .await
+        .expect("preferred 800 cover");
+        assert_eq!(*calls.borrow(), vec![large.clone()]);
+        assert_eq!((result.width, result.height), (800, 800));
+        assert_eq!(result.url, large);
+        assert!(!result.fallback_used);
+    }
+
+    #[tokio::test]
+    async fn qq_cover_retries_300_once_when_primary_download_or_decode_fails() {
+        let album_mid = "002fRO0N4FftzY";
+        let large = qq::album_cover_url(album_mid);
+        let small = qq::trusted_cover_fallback(&large).expect("trusted fallback");
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorder = calls.clone();
+        let result = download_cover_via(&large, move |target| {
+            recorder.borrow_mut().push(target.clone());
+            async move {
+                if target.contains("T002R800x800M000") {
+                    decode_fetched(png_without_idat(800, 800))
+                } else {
+                    decode_fetched(real_png(300, 300))
+                }
+            }
+        })
+        .await
+        .expect("fallback cover after real decode failure");
+        assert_eq!(*calls.borrow(), vec![large, small.clone()]);
+        assert_eq!((result.width, result.height), (300, 300));
+        assert_eq!(result.url, small);
+        assert!(result.fallback_used);
+    }
+
+    #[tokio::test]
+    async fn qq_cover_reports_failure_after_both_tiers_fail() {
+        let large = qq::album_cover_url("002fRO0N4FftzY");
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorder = calls.clone();
+        let error = download_cover_via(&large, move |target| {
+            let is_large = target.contains("T002R800x800M000");
+            recorder.borrow_mut().push(target);
+            async move {
+                if is_large {
+                    Err(anyhow::anyhow!("原图 404"))
+                } else {
+                    Err(anyhow::anyhow!("小图 503"))
+                }
+            }
+        })
+        .await
+        .expect_err("both cover tiers fail");
+        let message = format!("{error:#}");
+        assert!(message.contains("原图 404"));
+        assert!(message.contains("小图 503"));
+        assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn non_qq_cover_never_rewrites_or_retries_fallback() {
+        let non_qq = "https://is1-ssl.mzstatic.com/image/thumb/Music/300x300bb.jpg";
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorder = calls.clone();
+        let result = download_cover_via(non_qq, move |target| {
+            recorder.borrow_mut().push(target);
+            async move { Err::<FetchedCover, _>(anyhow::anyhow!("下载失败")) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(*calls.borrow(), vec![non_qq.to_string()]);
+        assert_eq!(
+            qq::trusted_cover_fallback(
+                "https://evil.example/music/photo_new/T002R800x800M000abc.jpg"
+            ),
+            None
+        );
+
+        for blocked_url in [
+            "https://y.gtimg.cn/other.jpg",
+            "https://foo.y.gtimg.cn/music/photo_new/T002R800x800M000002fRO0N4FftzY.jpg",
+            "https://foo.y.qq.com/music/photo_new/T002R800x800M000002fRO0N4FftzY.jpg",
+        ] {
+            let blocked_calls = Rc::new(RefCell::new(Vec::new()));
+            let blocked_recorder = blocked_calls.clone();
+            let blocked = download_cover_via(blocked_url, move |target| {
+                blocked_recorder.borrow_mut().push(target);
+                async move { decode_fetched(real_png(300, 300)) }
+            })
+            .await;
+            assert!(blocked.is_err(), "blocked: {blocked_url}");
+            assert!(blocked_calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn image_dimensions_fully_decodes_real_images_and_rejects_header_only_bad_images() {
+        assert_eq!(image_dimensions(&real_png(800, 800)).unwrap(), (800, 800));
+        assert_eq!(image_dimensions(&real_png(300, 300)).unwrap(), (300, 300));
+        assert_eq!(image_dimensions(&real_jpeg(640, 480)).unwrap(), (640, 480));
+        assert_eq!(
+            image_dimensions(&real_image(64, 48, image::ImageFormat::Gif)).unwrap(),
+            (64, 48)
+        );
+        assert!(image_dimensions(&png_without_idat(800, 800)).is_err());
+        assert!(image_dimensions(&jpeg_without_scan(640, 480)).is_err());
+        assert!(image_dimensions(&gif_header_only(320, 240)).is_err());
+        assert!(image_dimensions(b"not an image").is_err());
+        assert!(allowed_cover_host("y.gtimg.cn"));
+        assert!(allowed_cover_host("y.qq.com"));
+        assert!(!allowed_cover_host("foo.y.gtimg.cn"));
+        assert!(!allowed_cover_host("foo.y.qq.com"));
+        assert!(!allowed_cover_host("evily.gtimg.cn"));
+    }
 }

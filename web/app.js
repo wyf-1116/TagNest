@@ -80,6 +80,22 @@ function coverUrl(id) {
   return `/api/tracks/${id}/cover`;
 }
 
+function qqCoverFallbackUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || !['y.gtimg.cn', 'y.qq.com'].includes(parsed.hostname)
+      || parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return '';
+    const prefix = '/music/photo_new/T002R800x800M000';
+    const suffix = '.jpg';
+    if (!parsed.pathname.startsWith(prefix) || !parsed.pathname.endsWith(suffix)) return '';
+    const albumMid = parsed.pathname.slice(prefix.length, -suffix.length);
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(albumMid)) return '';
+    return `https://${parsed.hostname}/music/photo_new/T002R300x300M000${albumMid}.jpg`;
+  } catch {
+    return '';
+  }
+}
+
 function statusLabel(text, kind = '') {
   return `<span class="mini-flag ${kind}">${escapeHtml(text)}</span>`;
 }
@@ -1061,14 +1077,16 @@ function renderScrapeCandidates(trackId) {
     return;
   }
   container.innerHTML = state.scrapeCandidates.map((candidate, index) => {
+    const coverFallback = qqCoverFallbackUrl(candidate.cover_url);
     const cover = candidate.cover_url
-      ? `<img src="${escapeHtml(candidate.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`
+      ? `<img src="${escapeHtml(candidate.cover_url)}" data-cover-fallback="${escapeHtml(coverFallback)}" alt="" loading="lazy">`
       : icon('disc');
     const tags = [
       candidate.album ? `<span class="tag-mini">${escapeHtml(candidate.album)}</span>` : '',
       candidate.year ? `<span class="tag-mini">${candidate.year}</span>` : '',
       candidate.track ? `<span class="tag-mini">Track ${candidate.track}${candidate.track_total ? `/${candidate.track_total}` : ''}</span>` : '',
       candidate.duration_ms ? `<span class="tag-mini">${fmtDuration(candidate.duration_ms)}</span>` : '',
+      candidate.cover_url ? `<span class="tag-mini cover-size hidden" data-cover-size="${index}"></span>` : '',
     ].join('');
     return `
       <div class="candidate">
@@ -1084,8 +1102,55 @@ function renderScrapeCandidates(trackId) {
         </div>
       </div>`;
   }).join('');
+  bindCandidateCovers(container);
   $$('[data-apply-candidate]', container).forEach((button) => {
     button.addEventListener('click', () => applyCandidate(trackId, Number(button.dataset.applyCandidate), button));
+  });
+}
+
+function bindCandidateCovers(container) {
+  $$('.candidate-cover img', container).forEach((img) => {
+    const card = img.closest('.candidate');
+    const coverWrap = img.closest('.candidate-cover');
+    const sizeBadge = card ? $('.cover-size', card) : null;
+    let triedFallback = false;
+    let usedFallback = false;
+    const fail = () => {
+      const fallback = img.dataset.coverFallback || '';
+      if (fallback && !triedFallback) {
+        triedFallback = true;
+        usedFallback = true;
+        img.src = fallback;
+        return;
+      }
+      if (coverWrap) {
+        coverWrap.classList.add('failed');
+        coverWrap.title = '封面加载失败，应用时将保留原封面';
+        coverWrap.innerHTML = `${icon('alert')}<span class="cover-failed-text">封面加载失败</span>`;
+      }
+      if (sizeBadge) {
+        sizeBadge.textContent = '封面不可用';
+        sizeBadge.classList.remove('hidden');
+        sizeBadge.classList.add('warn');
+      }
+    };
+    const loaded = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        fail();
+        return;
+      }
+      if (sizeBadge) {
+        sizeBadge.textContent = `${img.naturalWidth}×${img.naturalHeight}${usedFallback ? ' 回退' : ''}`;
+        sizeBadge.classList.remove('hidden');
+      }
+      if (coverWrap) coverWrap.classList.remove('failed');
+    };
+    img.addEventListener('load', loaded);
+    img.addEventListener('error', fail);
+    if (img.complete) {
+      if (img.naturalWidth && img.naturalHeight) loaded();
+      else fail();
+    }
   });
 }
 
@@ -1106,10 +1171,21 @@ async function applyCandidate(trackId, index, button) {
   button.disabled = true;
   button.innerHTML = `<span class="spinner"></span>`;
   try {
-    await withLoading('写入元数据与封面…', () => api('/api/scrape/apply', {
+    const result = await withLoading('写入元数据与封面…', () => api('/api/scrape/apply', {
       method: 'POST',
       body: { track_id: trackId, candidate, overwrite, cover, fields },
     }));
+    const coverInfo = result?.cover;
+    let coverMessage = '';
+    let coverWarning = false;
+    if (coverInfo?.status === 'failed') {
+      coverMessage = `；${coverInfo.message || '封面获取失败，已保留原封面'}`;
+      coverWarning = true;
+    } else if (coverInfo?.status === 'applied') {
+      coverMessage = `；封面 ${coverInfo.width}×${coverInfo.height}${coverInfo.fallback_used ? '（已回退小图）' : ''}`;
+    } else if (coverInfo?.status === 'kept' && coverInfo.message) {
+      coverMessage = `；${coverInfo.message}`;
+    }
     let lyricsMessage = '';
     if (!noLyrics) {
       try {
@@ -1131,7 +1207,11 @@ async function applyCandidate(trackId, index, button) {
         lyricsMessage = `；歌词未写入：${error.message}`;
       }
     }
-    toast(`已应用来自 ${providerLabel(candidate.source)} 的元数据${lyricsMessage}`);
+    toast(
+      `已应用来自 ${providerLabel(candidate.source)} 的元数据${coverMessage}${lyricsMessage}`,
+      coverWarning ? 'warn' : 'success',
+      coverWarning ? 7000 : 3600,
+    );
     closeModal();
     await Promise.all([loadTracks(), loadStats()]);
   } catch (error) {
@@ -1239,6 +1319,8 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
   let lyricsUpdated = 0;
   const failures = [];
   const successful = [];
+  const warnings = [];
+  const coverSummaries = [];
 
   const body = `
     <div class="auto-job">
@@ -1290,13 +1372,15 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
         },
       });
       const item = result.results?.[0];
+      let coverInfo = item?.cover || null;
       if (item?.preview) {
         const choice = cancelled ? null : await confirmScrapeChanges(item, fields, cover);
         if (choice) {
-          await api('/api/scrape/apply', { method: 'POST', body: {
+          const applied = await api('/api/scrape/apply', { method: 'POST', body: {
             track_id: id, candidate: item.candidate, overwrite: true,
             fields: choice.filter(key => key !== 'cover'), cover: choice.includes('cover'),
           }});
+          coverInfo = applied?.cover || null;
         } else {
           item.ok = false;
           item.skipped = true;
@@ -1306,6 +1390,11 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
       if (item?.ok) {
         updated += 1;
         successful.push(id);
+        if (coverInfo?.status === 'applied') {
+          coverSummaries.push(`${label}：封面 ${coverInfo.width}×${coverInfo.height}${coverInfo.fallback_used ? '（已回退小图）' : ''}`);
+        } else if (coverInfo?.status === 'failed') {
+          warnings.push({ id, title: label, message: coverInfo.message || '封面获取失败，已保留原封面' });
+        }
       } else {
         failures.push({id, title: label, message: item?.message || '未匹配'});
       }
@@ -1353,18 +1442,21 @@ async function runAutoScrapeJob(ids, noLyrics, fields = DEFAULT_SCRAPE_FIELDS, c
     updated,
     ids.length + overflow.length,
     failures,
-    '应用', successful.map(name),
+    '应用', successful.map(name), warnings, coverSummaries,
   );
   if (cancelled) toast(`已停止，完成 ${updated} 首`, 'warn');
   await Promise.all([loadTracks(), loadStats()]);
 }
 
-function showBatchResult(title, updated, total, failures, unit = '处理', successes = []) {
+function showBatchResult(title, updated, total, failures, unit = '处理', successes = [], warnings = [], coverSummaries = []) {
   const body = `
     <div class="batch-summary">
       <div class="summary-number">${fmtNumber(updated)}<small> / ${fmtNumber(total)}</small></div>
       <p class="hint">${escapeHtml(title)}：成功${unit} ${fmtNumber(updated)} 首${failures.length ? `，${failures.length} 首失败或未处理` : '。'}</p>
       ${successes.length ? `<details><summary>成功文件</summary>${successes.map(file => `<div>${escapeHtml(file)}</div>`).join('')}</details>` : ''}
+      ${coverSummaries.length ? `<details><summary>封面尺寸</summary>${coverSummaries.map(line => `<div>${escapeHtml(line)}</div>`).join('')}</details>` : ''}
+      ${warnings.length ? `<div class="fail-list">${warnings.map((item) => `
+        <div class="fail-item warn"><span>${escapeHtml(item.title || `#${item.id}`)}</span><small>${escapeHtml(item.message || '封面获取失败，已保留原封面')}</small></div>`).join('')}</div>` : ''}
       ${failures.length ? `<div class="fail-list">${failures.map((item) => `
         <div class="fail-item"><span>${escapeHtml(item.title || `#${item.id}`)}</span><small>${escapeHtml(item.message || '未匹配')}</small></div>`).join('')}</div>` : ''}
     </div>`;
