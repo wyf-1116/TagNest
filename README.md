@@ -59,6 +59,12 @@
 
 ## 快速开始
 
+以下为通用 Docker 命令（非群晖）；群晖请使用 Container Manager 图形界面，见下方说明。
+
+群晖（Synology）部署教程（首次安装与旧版升级，DSM GUI 无 SSH）：[docs/synology/NAS.md](docs/synology/NAS.md)
+
+源码部署包：[TagNest-0.2.0-Synology.zip](https://github.com/wyf-1116/TagNest/releases/download/v0.2.0/TagNest-0.2.0-Synology.zip)
+
 ```bash
 git clone <repo> tagnest
 cd tagnest
@@ -84,6 +90,7 @@ iOS Safari 可「分享 → 添加到主屏幕」，Android Chrome 可「菜单 
 services:
   tagnest:
     build: .
+    image: tagnest:0.2.0
     ports:
       - "8080:8080"
     environment:
@@ -96,14 +103,27 @@ services:
     restart: unless-stopped
 ```
 
+### 群晖 Container Manager 图形界面更新（无 SSH）
+
+两条路径二选一（必须使用新版本 tag，不要使用 `latest`）：
+
+- **导入镜像**：先导入带新标签的 `tagnest:0.2.0` 镜像，再编辑项目 YAML，将 `image` 改为 `tagnest:0.2.0`，并删除 `build` 行，避免再次构建旧源码。
+- **源码构建**：先用 File Station 将构建目录中的源码更新到新版本，保留 `.env` 和 `data` 数据目录；项目 YAML 保留 `build: .`，并将 `image` 改为 `tagnest:0.2.0`。
+
+两者均需保留原有目录卷、端口和环境变量配置，保存后重新部署/重建项目。启动后核对容器运行镜像为 `tagnest:0.2.0`，打开 WebUI 确认侧边栏版本为 `v0.2.0`，并确认音乐目录映射未变。
+
 ### NAS 权限
 
-容器默认以 PUID/PGID（默认 `1000:1000`）运行。请保证该用户在音乐目录有读写权限，否则只能读取、无法写入标签：
+容器默认以 PUID/PGID（默认 `1000:1000`）运行。请保证该用户在音乐目录有读写权限，否则只能读取、无法写入标签。
+
+群晖请在 DSM 控制面板的「共享文件夹」中确认该用户/群组对音乐目录有读写权限；`PUID`、`PGID` 在 Container Manager 的项目 YAML `environment` 中设置（例如 `1026`、`100`），保存后重建项目，无需 SSH。Container Manager 仅用于管理项目配置。
+
+非群晖环境可用以下通用命令确认目录所有者并设置 PUID/PGID：
 
 ```bash
-# 群晖示例：确认目录所有者
+# 通用命令（非群晖）：确认目录所有者
 ls -ld /volume1/music
-# 如果 NAS 用户是 1026:100
+# 如果运行用户是 1026:100
 PUID=1026 PGID=100 docker compose up -d
 ```
 

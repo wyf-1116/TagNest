@@ -1,7 +1,7 @@
 services:
   tagnest:
     build: .
-    image: tagnest:latest
+    image: tagnest:0.2.0
     container_name: tagnest
     restart: unless-stopped
     ports:

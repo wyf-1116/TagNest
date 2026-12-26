@@ -1,0 +1,18 @@
+services:
+  tagnest-id:
+    image: busybox:1.37
+    container_name: tagnest-id
+    entrypoint: ["id"]
+    command: ["tagnest"]
+    user: "65534:65534"
+    network_mode: "none"
+    cap_drop: [ALL]
+    read_only: true
+    restart: "no"
+    volumes:
+      - type: bind
+        source: /etc/passwd
+        target: /etc/passwd
+        read_only: true
+        bind:
+          create_host_path: false
